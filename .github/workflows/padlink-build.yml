@@ -46,6 +46,11 @@ jobs:
           path: SideStore.ipa
 
       - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-dSYMs
+          path: SideStore.xcarchive/dSYMs
+
+      - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: build-log
