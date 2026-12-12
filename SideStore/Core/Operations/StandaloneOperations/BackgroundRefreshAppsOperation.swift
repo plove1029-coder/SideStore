@@ -67,6 +67,13 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
         if UserDefaults.standard.enableEMPforWireguard {
             try await startEMProxy()
         }
+
+        // A shortcut can cold-launch the app: the boot sequence loads the pairing file in parallel,
+        // so wait (up to 15s) instead of failing with "No valid pairing file".
+        for _ in 0..<30 {
+            guard case .failure = await isMinimuxerReady() else { break }
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
         
         defer {
             dbContext.perform {
