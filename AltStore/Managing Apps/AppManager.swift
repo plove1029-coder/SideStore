@@ -745,6 +745,15 @@ extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorL
 
     
 
+    // PadLink fork: forget installs that never reported back, otherwise a new one is silently skipped
+    func dropPendingInstalls()
+    {
+        self.progressLock.withLock {
+            for progress in self.installationProgress.values { progress.cancel() }
+            self.installationProgress.removeAll()
+        }
+    }
+
     func installationProgress(for app: AppProtocol) -> Progress?
     {
         return self.progressLock.withLock {

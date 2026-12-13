@@ -108,12 +108,18 @@ class URLHandler {
 @MainActor
 enum PadLinkAutoInstall {
     private static let publicKey = "BK/+b21AcEKkRTDpZkYAFwn6i9Kz2BRJTMDMqffrc2IvGBn9+somlN8p8BLEPTHn7QErkOn63ES0FQRLTGMlIBE="
-    private static var running = false
+    private static var startedAt: Date?
 
     static func run(_ remote: URL, signature: String) async {
-        guard !running else { return }
-        running = true
-        defer { running = false }
+        // An install can hang and never report back (12-14: every later link was then silently ignored),
+        // so "busy" expires and a newer link takes over.
+        if let started = startedAt, Date().timeIntervalSince(started) < 90 {
+            debugLog("[PadLinkAutoInstall] busy, ignoring link")
+            return
+        }
+        let mine = Date()
+        startedAt = mine
+        defer { if startedAt == mine { startedAt = nil } }
         do {
             let (tmp, response) = try await download(remote)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CocoaError(.fileReadUnknown) }
@@ -142,8 +148,13 @@ enum PadLinkAutoInstall {
                 .compactMap { ($0 as? UIWindowScene)?.windows.first(where: { $0.isKeyWindow })?.rootViewController }.first
             var openURL: URL?
             var failure: Error?
+            // a hung install also leaves its progress behind, which makes AppManager drop the new one
+            AppManager.shared.dropPendingInstalls()
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                var finished = false
                 _ = AppManager.shared.install(.url(ipa), presentingViewController: root) { result in
+                    guard !finished else { return }
+                    finished = true
                     switch result {
                     case .success(let app):
                         app.managedObjectContext?.performAndWait { openURL = app.openAppURL }
@@ -153,6 +164,8 @@ enum PadLinkAutoInstall {
                     done.resume()
                 }
             }
+            // a newer link took over while this one hung: leave the VPN and the screen to it
+            guard startedAt == mine else { return }
             if let failure { debugLog("[PadLinkAutoInstall] install failed: \(failure)") }
 
             if vpn {
