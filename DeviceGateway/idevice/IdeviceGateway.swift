@@ -76,6 +76,16 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
 
+    // PadLink: legacy lockdown heartbeat state (see "Legacy lockdown heartbeat" below).
+    private let legacyHeartbeatLock = NSLock()
+    private var legacyHeartbeatNeeded: Bool? = nil      // nil until ProductVersion was read
+    private var legacyHeartbeatRunning = false
+    private var legacyHeartbeatReady = false
+    private var legacyHeartbeatStartedAt = Date.distantPast
+    private var legacyHeartbeatLastUse = Date.distantPast
+    private var legacyHeartbeatActiveUses = 0
+    private var legacyHeartbeatGeneration = 0
+
     public override init() {
         try! super.init()
     }
@@ -86,6 +96,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func cleanup() {
         debugLog("[IdeviceGateway] cleanup() called")
+        stopLegacyHeartbeat()
         if let pairingFile = self.pairingFile {
             verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
             if pairingFileType == .rppairing {
@@ -559,7 +570,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             debugLog("[IdeviceGateway] performWithTcpService(\(serviceName)) failed because deviceEndpointIp is nil")
             throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
         }
-        
+
+        // PadLink: iOS 16 and earlier need a heartbeat while this service is open.
+        let holdsLegacyHeartbeat = beginLegacyHeartbeat(for: serviceName)
+        defer { if holdsLegacyHeartbeat { endLegacyHeartbeat() } }
+
 
 
         guard let pairingFileData = self.pairingFileData else {
@@ -619,6 +634,175 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         defer { cleanup(client) }
 
         return try action(client)
+    }
+
+    // MARK: - Legacy lockdown heartbeat (PadLink)
+    //
+    // iOS 16 and earlier close network lockdown services (AFC, installation_proxy, misagent)
+    // with TLS close_notify unless some client is answering com.apple.mobile.heartbeat
+    // (seen on iPhone SE iOS 15.8.5: "Failed to open remote AFC file ... close_notify";
+    // the same install succeeded while a laptop answered the heartbeat).
+    // While any lockdown TCP service is in use we hold one heartbeat connection on its own
+    // thread: wait for Marco, answer Polo, reconnect when the device drops it.
+    // Only for the lockdown pairing path on iOS < 17. Remote pairing (iOS 17+) is untouched.
+    // Heartbeat failures are only logged; the service call goes ahead as before.
+
+    private static let legacyHeartbeatIdleSeconds: TimeInterval = 90
+    private static let legacyHeartbeatReadyWaitSeconds: TimeInterval = 4
+
+    /// Returns true if the caller must call `endLegacyHeartbeat()` when its service is done.
+    private func beginLegacyHeartbeat(for serviceName: String) -> Bool {
+        guard pairingFileType == .lockdown,
+              serviceName != "heartbeat",
+              serviceName != "lockdownd" else {
+            return false
+        }
+
+        legacyHeartbeatLock.lock()
+        let known = legacyHeartbeatNeeded
+        legacyHeartbeatLock.unlock()
+
+        let needed: Bool
+        if let known = known {
+            needed = known
+        } else {
+            do {
+                let version = try syncGetLockdownValue(key: "ProductVersion")
+                let major = Int(version.split(separator: ".").first ?? "") ?? 0
+                needed = major > 0 && major < 17
+                debugLog("[IdeviceGateway] legacy heartbeat: ProductVersion \(version), needed = \(needed)")
+                legacyHeartbeatLock.lock()
+                legacyHeartbeatNeeded = needed
+                legacyHeartbeatLock.unlock()
+            } catch {
+                debugLog("[IdeviceGateway] legacy heartbeat: could not read ProductVersion, skipping: \(error)")
+                return false
+            }
+        }
+        guard needed else { return false }
+
+        legacyHeartbeatLock.lock()
+        legacyHeartbeatActiveUses += 1
+        legacyHeartbeatLastUse = Date()
+        if !legacyHeartbeatRunning {
+            legacyHeartbeatRunning = true
+            legacyHeartbeatReady = false
+            legacyHeartbeatStartedAt = Date()
+            let generation = legacyHeartbeatGeneration
+            let thread = Thread { [weak self] in
+                self?.legacyHeartbeatLoop(generation: generation)
+            }
+            thread.name = "minimuxer.legacy-heartbeat"
+            thread.qualityOfService = .utility
+            thread.start()
+            debugLog("[IdeviceGateway] legacy heartbeat: started for \(serviceName)")
+        }
+        let deadline = legacyHeartbeatStartedAt.addingTimeInterval(Self.legacyHeartbeatReadyWaitSeconds)
+        legacyHeartbeatLock.unlock()
+
+        // Give a freshly started heartbeat a moment to answer its first Marco.
+        // Bounded by the start time, so later calls (or a failing heartbeat) never wait again.
+        while Date() < deadline {
+            legacyHeartbeatLock.lock()
+            let ready = legacyHeartbeatReady
+            legacyHeartbeatLock.unlock()
+            if ready { break }
+            usleep(100_000)
+        }
+        return true
+    }
+
+    private func endLegacyHeartbeat() {
+        legacyHeartbeatLock.lock()
+        legacyHeartbeatActiveUses = max(0, legacyHeartbeatActiveUses - 1)
+        legacyHeartbeatLastUse = Date()
+        legacyHeartbeatLock.unlock()
+    }
+
+    private func stopLegacyHeartbeat() {
+        legacyHeartbeatLock.lock()
+        legacyHeartbeatGeneration += 1
+        legacyHeartbeatRunning = false
+        legacyHeartbeatReady = false
+        legacyHeartbeatNeeded = nil
+        legacyHeartbeatActiveUses = 0
+        legacyHeartbeatLock.unlock()
+    }
+
+    /// True when this heartbeat thread should exit (gateway reset or idle long enough).
+    private func legacyHeartbeatShouldStop(generation: Int) -> Bool {
+        legacyHeartbeatLock.lock()
+        defer { legacyHeartbeatLock.unlock() }
+        if generation != legacyHeartbeatGeneration { return true }
+        if legacyHeartbeatActiveUses == 0,
+           Date().timeIntervalSince(legacyHeartbeatLastUse) > Self.legacyHeartbeatIdleSeconds {
+            legacyHeartbeatRunning = false
+            legacyHeartbeatReady = false
+            return true
+        }
+        return false
+    }
+
+    private func setLegacyHeartbeatReady(_ ready: Bool, generation: Int) {
+        legacyHeartbeatLock.lock()
+        if generation == legacyHeartbeatGeneration {
+            legacyHeartbeatReady = ready
+        }
+        legacyHeartbeatLock.unlock()
+    }
+
+    private func legacyHeartbeatLoop(generation: Int) {
+        var failures = 0
+        var beats = 0
+        // Once a stop is decided this thread must exit, even if a new caller arrives right after
+        // (that caller starts a fresh thread because legacyHeartbeatRunning is false by then).
+        var stopDecided = false
+        while !stopDecided && !legacyHeartbeatShouldStop(generation: generation) {
+            let beatsAtConnect = beats
+            do {
+                try performWithTcpService(
+                    connect: heartbeat_connect,
+                    cleanup: heartbeat_client_free,
+                    serviceName: "heartbeat"
+                ) { client in
+                    var interval: UInt64 = 15
+                    while true {
+                        if self.legacyHeartbeatShouldStop(generation: generation) {
+                            stopDecided = true
+                            return
+                        }
+                        var newInterval: UInt64 = 0
+                        // get_marco's timeout is in seconds; leave slack past the device's interval.
+                        if let err = heartbeat_get_marco(client, interval + 10, &newInterval) {
+                            let msg = self.getErrorMessage(from: err)
+                            self.safeFreeError(err)
+                            throw IdeviceGatewayError(.serviceError, reason: "Heartbeat receive failed, error: (\(msg))")
+                        }
+                        if let err = heartbeat_send_polo(client) {
+                            let msg = self.getErrorMessage(from: err)
+                            self.safeFreeError(err)
+                            throw IdeviceGatewayError(.serviceError, reason: "Heartbeat send failed, error: (\(msg))")
+                        }
+                        self.setLegacyHeartbeatReady(true, generation: generation)
+                        beats += 1
+                        if beats == 1 || beats % 30 == 0 {
+                            debugLog("[IdeviceGateway] legacy heartbeat: polo #\(beats), device interval \(newInterval)s")
+                        }
+                        interval = newInterval > 0 ? min(newInterval, 60) : 15
+                    }
+                }
+            } catch {
+                setLegacyHeartbeatReady(false, generation: generation)
+                // A connection that answered at least once was a normal device-side drop.
+                failures = beats > beatsAtConnect ? 0 : failures + 1
+                debugLog("[IdeviceGateway] legacy heartbeat: connection ended (\(failures)): \(error)")
+            }
+            if stopDecided { break }
+            // The device drops the heartbeat every 10-20 s; reconnect quickly, back off on repeated failures.
+            let delay = failures == 0 ? 0.2 : min(Double(failures), 5.0)
+            Thread.sleep(forTimeInterval: delay)
+        }
+        debugLog("[IdeviceGateway] legacy heartbeat: stopped after \(beats) polos")
     }
 
     private func performWithEitherService<T>(
