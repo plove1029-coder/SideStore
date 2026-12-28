@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import UIKit
 
 public protocol BackgroundService: Sendable {
     var isRunning: Bool { get }
@@ -84,10 +85,36 @@ public final class BackgroundServiceManager: @unchecked Sendable {
             stop()
             return false
         }
+        stopWhenIdle()
         if !shared.isRunning {
             return shared.start()
         }
         return true
+    }
+
+    // The keepalive keeps the whole device awake, not just SideStore: a locked iPhone 13 Pro stayed at about 376 mW
+    // (roughly 4% of the battery per hour) until SideStore was closed. So stop it once SideStore has been in the background
+    // with nothing to install or refresh for a while. Launching, foregrounding and background fetches start it again.
+    private static let idleLimit: TimeInterval = 10 * 60
+    private static let idleCheckInterval: TimeInterval = 30
+    private static let idleLock = NSLock()
+    private nonisolated(unsafe) static var idleWatch: Task<Void, Never>?
+
+    private static func stopWhenIdle() {
+        idleLock.lock()
+        defer { idleLock.unlock() }
+        idleWatch?.cancel()
+        idleWatch = Task { @MainActor in
+            var idle: TimeInterval = 0
+            while idle < idleLimit {
+                try? await Task.sleep(nanoseconds: UInt64(idleCheckInterval * 1_000_000_000))
+                if Task.isCancelled { return }
+                let isBusy = UIApplication.shared.applicationState == .active || AppManager.shared.isActivelyManagingAnyApp
+                idle = isBusy ? 0 : idle + idleCheckInterval
+            }
+            print("BackgroundServiceManager: nothing to do in the background for \(Int(idleLimit)) seconds, stopping the keepalive")
+            stop()
+        }
     }
 
     private init() {}
