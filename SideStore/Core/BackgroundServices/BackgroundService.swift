@@ -114,6 +114,12 @@ public final class BackgroundServiceManager: @unchecked Sendable {
             }
             print("BackgroundServiceManager: nothing to do in the background for \(Int(idleLimit)) seconds, stopping the keepalive")
             stop()
+            // EMProxy (WireGuard, iOS 16 and earlier) never reopens its socket once iOS has reclaimed it from a suspended app:
+            // on the next resume its thread spins at full speed and logs about 4 MB per second until SideStore is closed.
+            // Quit instead of being suspended, so the next launch starts EMProxy from scratch.
+            if UserDefaults.standard.enableEMPforWireguard {
+                exit(0)
+            }
         }
     }
 
